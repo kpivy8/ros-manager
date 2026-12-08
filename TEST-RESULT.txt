@@ -1,0 +1,9 @@
+app/src/main/java/com/kp/routeros/RouterApi.kt:19:42: warning: lateinit is unnecessary: definitely initialized in constructors
+    private val socket=Socket(); private lateinit var input:InputStream; private lateinit var out:OutputStream
+                                         ^
+app/src/main/java/com/kp/routeros/RouterApi.kt:19:82: warning: lateinit is unnecessary: definitely initialized in constructors
+    private val socket=Socket(); private lateinit var input:InputStream; private lateinit var out:OutputStream
+                                                                                 ^
+PASS: framing, IPv4, login, rules, DHCP comment display, add, duplicate, delete, trap recovery; cleanup triggers, batch once, partial success, zero success, self-connection last, interrupted cleanup, reconnect without replay
+
+V1.3: UI-only change; prior API test results retained. Android UI build/visual validation not performed.
