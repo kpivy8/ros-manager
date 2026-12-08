@@ -1,0 +1,177 @@
+name: Build and release APK
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: routeros-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    outputs:
+      artifact: ${{ steps.meta.outputs.artifact }}
+      tag: ${{ steps.meta.outputs.tag }}
+      title: ${{ steps.meta.outputs.title }}
+      sha: ${{ steps.meta.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Determine build identity
+        id: meta
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          short=${sha:0:10}
+          safe=$(printf '%s' "$REF_NAME" | sed -E 's/[^A-Za-z0-9._-]+/-/g')
+          title="$REF_NAME-$short"
+          if [[ "$EVENT" == push || "$REF_TYPE" == tag ]]; then
+            tag="$REF_NAME"
+          else
+            tag="$safe-$short"
+          fi
+          git check-ref-format "refs/tags/$tag"
+          printf 'sha=%s\ntag=%s\ntitle=%s\nartifact=RouterOSManager-%s-%s\n' "$sha" "$tag" "$title" "$safe" "$short" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.9'
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools'
+      - name: Run RouterOS API tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl --fail --location --retry 3 --output "$tmp/kotlin.zip" https://github.com/JetBrains/kotlin/releases/download/v2.0.21/kotlin-compiler-2.0.21.zip
+          unzip -q "$tmp/kotlin.zip" -d "$tmp"
+          export PATH="$tmp/kotlinc/bin:$PATH"
+          kotlinc -version
+          bash test-api.sh
+      - name: Build unsigned Release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -e release.jks ]]; then
+            echo 'Unexpected release.jks in checkout; remove it from repository.' >&2
+            exit 1
+          fi
+          gradle --no-daemon :app:assembleRelease
+          test -f app/build/outputs/apk/release/app-release-unsigned.apk
+      - name: Align, sign and verify APK
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ARTIFACT: ${{ steps.meta.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${ANDROID_KEYSTORE_BASE64:?Missing ANDROID_KEYSTORE_BASE64}"
+          : "${ANDROID_KEYSTORE_PASSWORD:?Missing ANDROID_KEYSTORE_PASSWORD}"
+          : "${ANDROID_KEY_ALIAS:?Missing ANDROID_KEY_ALIAS}"
+          export ANDROID_KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+          tmp=$(mktemp -d "$RUNNER_TEMP/routeros-sign.XXXXXX")
+          trap 'rm -rf "$tmp"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$tmp/release.p12"
+          unset ANDROID_KEYSTORE_BASE64
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          mkdir -p dist
+          apk="dist/$ARTIFACT.apk"
+          "$tools/zipalign" -P 16 -f -v 4 app/build/outputs/apk/release/app-release-unsigned.apk "$tmp/aligned.apk"
+          "$tools/apksigner" sign --ks "$tmp/release.p12" --ks-type PKCS12 \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass env:ANDROID_KEY_PASSWORD --out "$apk" "$tmp/aligned.apk"
+          "$tools/zipalign" -c -P 16 -v 4 "$apk"
+          "$tools/apksigner" verify --verbose --print-certs "$apk" | tee "$tmp/verify.txt"
+          keytool -exportcert -storetype PKCS12 -keystore "$tmp/release.p12" \
+            -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" -file "$tmp/cert.der"
+          expected=$(sha256sum "$tmp/cert.der" | cut -d' ' -f1)
+          actual=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$tmp/verify.txt" | tr 'A-F' 'a-f')
+          test "$actual" = "$expected"
+          test "$(grep -c '^Signer #[0-9]* certificate SHA-256 digest:' "$tmp/verify.txt")" -eq 1
+          (cd dist; sha256sum "$ARTIFACT.apk" > "$ARTIFACT.apk.sha256")
+          printf '### Verified APK\n- APK: `%s.apk`\n- Signing certificate SHA-256: `%s`\n' "$ARTIFACT" "$expected" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload signed APK and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.artifact }}
+          path: |
+            dist/*.apk
+            dist/*.apk.sha256
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+  release:
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: dist
+      - name: Publish or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          TITLE: ${{ needs.build.outputs.title }}
+          SHA: ${{ needs.build.outputs.sha }}
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          (cd dist; sha256sum -c "$ARTIFACT.apk.sha256")
+          encoded=$(jq -rn --arg tag "$TAG" '$tag|@uri')
+          ref_api="repos/$GH_REPO/git/ref/tags/$encoded"
+          if ! gh api "$ref_api" >/dev/null; then
+            if [[ "$EVENT" != workflow_dispatch || "$REF_TYPE" != branch ]]; then
+              echo 'Original Git tag is missing or inaccessible.' >&2
+              exit 1
+            fi
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" >/dev/null
+          fi
+          # Resolve lightweight or annotated tag to its commit; never move an existing tag.
+          actual=$(gh api "repos/$GH_REPO/commits/$encoded" --jq .sha)
+          if [[ "$actual" != "$SHA" ]]; then
+            echo 'Release tag does not point to the built commit.' >&2
+            exit 1
+          fi
+          assets=("dist/$ARTIFACT.apk" "dist/$ARTIFACT.apk.sha256")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            gh release edit "$TAG" --title "$TITLE" --draft=false --prerelease=false
+          else
+            gh release create "$TAG" "${assets[@]}" --verify-tag --title "$TITLE" --generate-notes
+          fi
+          url=$(gh release view "$TAG" --json url --jq .url)
+          printf '### Published Release\n- Tag: `%s`\n- Commit: `%s`\n- [Download Release](%s)\n' "$TAG" "$SHA" "$url" >> "$GITHUB_STEP_SUMMARY"
